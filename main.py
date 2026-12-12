@@ -2,6 +2,8 @@ import os
 import json
 import time
 import math
+import re
+import unicodedata
 import sqlite3
 import logging
 import urllib.request
@@ -19,7 +21,10 @@ db.executescript('''CREATE TABLE IF NOT EXISTS questions(
  status TEXT DEFAULT 'pending');
  CREATE TABLE IF NOT EXISTS states(uid INTEGER PRIMARY KEY, mode TEXT, target INTEGER);
  CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER);
- CREATE TABLE IF NOT EXISTS cooldowns(uid INTEGER PRIMARY KEY, until REAL);''')
+ CREATE TABLE IF NOT EXISTS cooldowns(uid INTEGER PRIMARY KEY, until REAL);
+ CREATE TABLE IF NOT EXISTS deliveries(qid INTEGER PRIMARY KEY, recipient INTEGER, sent_at REAL);
+ CREATE INDEX IF NOT EXISTS deliveries_recipient_time ON deliveries(recipient,sent_at);
+ CREATE TABLE IF NOT EXISTS digests(uid INTEGER PRIMARY KEY, message_id INTEGER);''')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
 def api(method, **data):
@@ -37,11 +42,58 @@ def api(method, **data):
 def keyboard(rows):
     return {'inline_keyboard': [[{'text': t, 'callback_data': c} for t, c in row] for row in rows]}
 
-HOME = keyboard([[('✉️ Задать вопрос', 'ask')], [('📥 Входящие', 'inbox'), ('📤 Мои вопросы', 'mine')], [('ℹ️ Как это работает', 'help')]])
+HOME = keyboard([[('✉️ Задать вопрос', 'ask')], [('📂 Вопросы', 'inbox'), ('📤 Мои вопросы', 'mine')], [('ℹ️ Как это работает', 'help')]])
 BACK = keyboard([[('🏠 Главное меню', 'home')]])
 
-def send(uid, text, markup=None):
-    return api('sendMessage', chat_id=uid, text=text, parse_mode='HTML', reply_markup=markup or BACK)
+def send(uid, text, markup=None, silent=False):
+    return api('sendMessage', chat_id=uid, text=text, parse_mode='HTML', reply_markup=markup or BACK, disable_notification=silent)
+
+def abusive(text):
+    text = unicodedata.normalize('NFKC', text).lower().replace('ё', 'е')
+    if re.search(r'\b(?:fuck\w*|shit\w*|bitch\w*|asshole\w*)\b', text):
+        return True
+    text = text.translate(str.maketrans({'a':'а','c':'с','e':'е','o':'о','p':'р','x':'х','y':'у','0':'о','3':'з','@':'а'}))
+    words = re.findall(r'[а-яa-z]+', text)
+    # Also catch letters separated by punctuation/spaces (e.g. "д у р а к").
+    joined = re.sub(r'(?<![а-яa-z])[а-яa-z](?:[\s\W_]+[а-яa-z](?![а-яa-z])){2,}', lambda m: re.sub(r'[^а-яa-z]', '', m.group()), text)
+    words += re.findall(r'[а-яa-z]+', joined)
+    pattern = r'^(?:бля(?:д|т|ть|дь|дина).*|сука|суки|суч(?:ка|ки|ара).*|хуй.*|ху[еяию].*|пизд.*|(?:за|вы|по|на|от|под|при|до|пере)?[еe]б(?:а|у|и|л|н|о|е).*|уеб.*|долбоеб.*|еб.*|мудак.*|мудил.*|дебил.*|идиот.*|кретин.*|тупица.*|дурак.*|дура|дураки|мраз.*|тварь|твари|гандон.*|гондон.*|шлюх.*|пидор.*|пидар.*|лох|лошара.*|чмо.*|сволоч.*|ублюд.*|гнида|гниды|fuck.*|shit.*|bitch.*|asshole.*)$'
+    if any(re.match(pattern, word) for word in words):
+        return True
+    compact = re.sub(r'[^а-яa-z]', '', text)
+    return any(phrase in compact for phrase in ('ятебяубью', 'тебяубью', 'сдохни', 'убейсебя', 'сдохнитварь', 'пошелнах', 'пошланах', 'идинах'))
+
+def pending_count(uid):
+    return db.execute("SELECT count(*) FROM questions WHERE recipient=? AND status='pending'", (uid,)).fetchone()[0]
+
+def refresh_digest(uid, create=False):
+    row = db.execute('SELECT message_id FROM digests WHERE uid=?', (uid,)).fetchone()
+    if not row and not create:
+        return
+    count = pending_count(uid)
+    text = f'📂 <b>У вас {count} вопросов без ответа</b>\n\nНовые вопросы собраны в папке. Открой её, когда будет удобно.' if count else '✅ <b>Все вопросы разобраны</b>\nНовых вопросов без ответа нет.'
+    markup = keyboard([[('📂 Открыть папку', 'inbox')], [('🏠 Главное меню', 'home')]])
+    if row:
+        try:
+            api('editMessageText', chat_id=uid, message_id=row[0], text=text, parse_mode='HTML', reply_markup=markup)
+            return
+        except RuntimeError:
+            # An unchanged or no longer editable card must not create notification spam.
+            return
+    if create:
+        result = send(uid, text, markup, silent=True)
+        db.execute('INSERT OR REPLACE INTO digests VALUES(?,?)', (uid, result['message_id']))
+        db.commit()
+
+def deliver_question(uid, qid, text):
+    recent = db.execute('SELECT count(*) FROM deliveries WHERE recipient=? AND sent_at>?', (uid, time.time() - 3600)).fetchone()[0]
+    if recent < 3:
+        send(uid, f'📩 <b>Новый вопрос №{qid}</b>\n\n{escape(text)}', keyboard([[('💬 Ответить', f'reply:{qid}')], [('📂 Открыть папку', 'inbox')]]))
+        refresh_digest(uid)
+    else:
+        refresh_digest(uid, create=True)
+    db.execute('INSERT INTO deliveries VALUES(?,?,?)', (qid, uid, time.time()))
+    db.commit()
 
 def state(uid, mode=None, target=0):
     db.execute('DELETE FROM states WHERE uid=?', (uid,))
@@ -70,6 +122,21 @@ def show_question(uid, q):
         text += '\n\n⏳ Ожидает ответа'
     send(uid, text)
 
+def show_inbox(uid, page=0):
+    count = pending_count(uid)
+    page = min(page, max(0, (count - 1) // 8))
+    qs = db.execute("SELECT id,body FROM questions WHERE recipient=? AND status='pending' ORDER BY id LIMIT 8 OFFSET ?", (uid, page * 8)).fetchall()
+    rows = [[(f'✉️ №{qid} · ' + ' '.join(body.split())[:38], f'view:{qid}')] for qid, body in qs]
+    nav = []
+    if page:
+        nav.append(('← Назад', f'page:{page-1}'))
+    if (page + 1) * 8 < count:
+        nav.append(('Далее →', f'page:{page+1}'))
+    if nav:
+        rows.append(nav)
+    rows += [[('🔄 Обновить', f'page:{page}')], [('🏠 Главное меню', 'home')]]
+    send(uid, f'📂 <b>Вопросы · {count} без ответа</b>\n\nВыбери вопрос, чтобы прочитать и ответить.' if qs else '✨ <b>Папка пуста</b>\nВопросов без ответа пока нет.', keyboard(rows))
+
 def callback(c):
     uid = c['from']['id']
     api('answerCallbackQuery', callback_query_id=c['id'])
@@ -93,17 +160,24 @@ def callback(c):
         state(uid, 'ask', target)
         send(uid, '✍️ <b>Вопрос для ' + escape(TEAM[target]) + '</b>\n\nНапиши вопрос одним текстовым сообщением (до 3000 символов).\nДля отмены нажми «Главное меню».')
     elif data == 'help':
-        send(uid, '💡 <b>Как это работает</b>\n\n1. Нажми «Задать вопрос».\n2. Выбери участника по нику.\n3. Напиши вопрос.\n4. Участник нажмёт «Ответить», и ответ придёт тебе.\n\nКаждому участнику нужно сначала нажать /start у бота. Вопросы и ответы сохраняются. /cancel — отмена ввода.')
+        send(uid, '💡 <b>Как это работает</b>\n\n1. Нажми «Задать вопрос».\n2. Выбери участника по нику.\n3. Напиши вопрос.\n4. Участник нажмёт «Ответить», и ответ придёт тебе.\n\nКаждому участнику нужно сначала нажать /start у бота. После первых 3 вопросов за час новые собираются в папке без отдельных уведомлений. Мат, оскорбления и угрозы запрещены. Вопросы и ответы сохраняются. /cancel — отмена ввода.')
     elif data == 'mine':
         qs = db.execute('SELECT * FROM questions WHERE sender=? AND status != ? ORDER BY id DESC LIMIT 10', (uid, 'failed')).fetchall()
         send(uid, '📤 <b>Мои вопросы</b>\nПоследние 10 вопросов.' if qs else '📤 Здесь появятся твои отправленные вопросы.')
         for q in reversed(qs):
             show_question(uid, q)
     elif data == 'inbox':
-        qs = db.execute("SELECT * FROM questions WHERE recipient=? AND status='pending' ORDER BY id LIMIT 10", (uid,)).fetchall()
-        send(uid, '📥 <b>Входящие</b>\nПоказываю до 10 вопросов без ответа.' if qs else '✨ Вопросов без ответа пока нет.')
-        for q in qs:
-            send(uid, f'📩 <b>Вопрос №{q[0]}</b>\n\n{escape(q[3])}', keyboard([[('💬 Ответить', f'reply:{q[0]}')], [('🏠 Главное меню', 'home')]]))
+        show_inbox(uid)
+    elif data.startswith('page:'):
+        show_inbox(uid, max(0, int(data[5:])))
+    elif data.startswith('view:'):
+        qid = int(data[5:])
+        q = db.execute('SELECT * FROM questions WHERE id=? AND recipient=?', (qid, uid)).fetchone()
+        if not q:
+            return
+        rows = [[('💬 Ответить', f'reply:{qid}')]] if q[5] == 'pending' else []
+        rows += [[('📂 К вопросам', 'inbox')]]
+        send(uid, f'📩 <b>Вопрос №{qid}</b>\n\n{escape(q[3])}' + ('\n\n✅ Ответ отправлен' if q[5] == 'answered' else ''), keyboard(rows))
     elif data.startswith('reply:'):
         qid = int(data[6:])
         q = db.execute('SELECT * FROM questions WHERE id=? AND recipient=?', (qid, uid)).fetchone()
@@ -128,6 +202,9 @@ def message(m):
     if not text or len(text) > 3000:
         send(uid, 'Отправь текст от 1 до 3000 символов. Вложения пока не поддерживаются.')
         return
+    if abusive(text):
+        send(uid, '🛡 <b>Сообщение не отправлено</b>\n\nВ тексте обнаружены мат, оскорбление или угроза. Переформулируй спокойно и отправь ещё раз.')
+        return
     if st[0] == 'ask':
         if on_cooldown(uid):
             return
@@ -135,7 +212,7 @@ def message(m):
         qid = cur.lastrowid
         db.commit()
         try:
-            send(st[1], f'📩 <b>Новый вопрос №{qid}</b>\n\n{escape(text)}', keyboard([[('💬 Ответить', f'reply:{qid}')], [('📥 Входящие', 'inbox')]]))
+            deliver_question(st[1], qid, text)
         except RuntimeError:
             db.execute("UPDATE questions SET status='failed' WHERE id=?", (qid,))
             db.commit()
@@ -158,6 +235,7 @@ def message(m):
         db.execute("UPDATE questions SET answer=?,status='answered' WHERE id=?", (text, q[0]))
         db.commit()
         state(uid)
+        refresh_digest(uid)
         send(uid, '✅ <b>Ответ доставлен!</b>\nСпасибо, что помог команде.', HOME)
 
 def main():
