@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import math
 import sqlite3
 import logging
 import urllib.request
@@ -17,7 +18,8 @@ db.executescript('''CREATE TABLE IF NOT EXISTS questions(
  id INTEGER PRIMARY KEY, sender INTEGER, recipient INTEGER, body TEXT, answer TEXT,
  status TEXT DEFAULT 'pending');
  CREATE TABLE IF NOT EXISTS states(uid INTEGER PRIMARY KEY, mode TEXT, target INTEGER);
- CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER);''')
+ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER);
+ CREATE TABLE IF NOT EXISTS cooldowns(uid INTEGER PRIMARY KEY, until REAL);''')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
 def api(method, **data):
@@ -51,6 +53,14 @@ def home(uid):
     state(uid)
     send(uid, '🇰🇿 <b>Kazah — Вопросы</b>\n\nНа связи — твоя команда.\nВыбери участника, задай вопрос и получи ответ здесь.\n\n<b>С чего начнём?</b>', HOME)
 
+def on_cooldown(uid):
+    row = db.execute('SELECT until FROM cooldowns WHERE uid=?', (uid,)).fetchone()
+    remaining = max(0, math.ceil(row[0] - time.time())) if row else 0
+    if remaining:
+        minutes, seconds = divmod(remaining, 60)
+        send(uid, f'⏳ <b>Подожди немного</b>\n\nВопросы можно отправлять раз в 5 минут.\nДо следующего вопроса: <b>{minutes} мин {seconds:02d} сек</b>.')
+    return remaining > 0
+
 def show_question(uid, q):
     name = escape(TEAM.get(q[2], 'Участник'))
     text = f'✉️ <b>Вопрос №{q[0]}</b>\nКому: <b>{name}</b>\n\n{escape(q[3])}'
@@ -67,12 +77,16 @@ def callback(c):
     if data == 'home':
         home(uid)
     elif data == 'ask':
+        if on_cooldown(uid):
+            return
         state(uid)
         people = list(TEAM.items())
         rows = [[(name, 'to:' + str(i)) for i, name in people[n:n+2]] for n in range(0, len(people), 2)]
         rows.append([('🏠 Главное меню', 'home')])
         send(uid, '👥 <b>Кому зададим вопрос?</b>\n\nВыбери участника команды:', keyboard(rows))
     elif data.startswith('to:'):
+        if on_cooldown(uid):
+            return
         target = int(data[3:])
         if target not in TEAM:
             return
@@ -115,6 +129,8 @@ def message(m):
         send(uid, 'Отправь текст от 1 до 3000 символов. Вложения пока не поддерживаются.')
         return
     if st[0] == 'ask':
+        if on_cooldown(uid):
+            return
         cur = db.execute('INSERT INTO questions(sender,recipient,body) VALUES(?,?,?)', (uid, st[1], text))
         qid = cur.lastrowid
         db.commit()
@@ -125,8 +141,10 @@ def message(m):
             db.commit()
             send(uid, 'Не удалось доставить вопрос. Попроси участника открыть бота и нажать /start, затем попробуй снова. Текст можно отправить ещё раз.')
             return
+        db.execute('INSERT OR REPLACE INTO cooldowns VALUES(?,?)', (uid, time.time() + 300))
+        db.commit()
         state(uid)
-        send(uid, '✅ <b>Вопрос отправлен!</b>\n\nПолучатель: <b>' + escape(TEAM[st[1]]) + '</b>\nОтвет придёт сюда.', HOME)
+        send(uid, '✅ <b>Вопрос отправлен!</b>\n\nПолучатель: <b>' + escape(TEAM[st[1]]) + '</b>\nОтвет придёт сюда.\n\nСледующий вопрос можно отправить через 5 минут.', HOME)
     elif st[0] == 'reply':
         q = db.execute("SELECT * FROM questions WHERE id=? AND recipient=? AND status='pending'", (st[1], uid)).fetchone()
         if not q:
